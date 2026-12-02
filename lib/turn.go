@@ -213,7 +213,10 @@ func (f *frameReader) read(deadline time.Time) (*message, error) {
 			if len(f.buf) >= total {
 				frame := make([]byte, total)
 				copy(frame, f.buf[:total])
-				f.buf = f.buf[total:]
+				// 就地压缩而不是 f.buf = f.buf[total:]：后者让起点一路后移，
+				// cap 很快耗尽，高频收包时反复换底层数组
+				n := copy(f.buf, f.buf[total:])
+				f.buf = f.buf[:n]
 				return parse(frame)
 			}
 		}
@@ -306,7 +309,9 @@ func (c *client) recvTID(tid [12]byte) (*message, error) {
 			return m, nil
 		}
 		// 401 重发前可能残留旧响应，按 TID 归档而不是直接丢掉
-		c.pend[string(m.tid[:])] = m
+		if c.pend != nil {
+			c.pend[string(m.tid[:])] = m
+		}
 	}
 }
 
@@ -455,7 +460,7 @@ var (
 	dnsCache = make(map[string]dnsEntry)
 )
 
-func resolveCached(host string) (net.IP, error) {
+func resolveCached(ctx context.Context, host string) (net.IP, error) {
 	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
 		if v4 := ip.To4(); v4 != nil {
 			return v4, nil
@@ -469,9 +474,9 @@ func resolveCached(host string) (net.IP, error) {
 	}
 	dnsMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	c, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ip, err := resolveIPv4(ctx, host)
+	ip, err := resolveIPv4(c, host)
 	if err != nil {
 		return nil, err
 	}
@@ -537,7 +542,7 @@ func (t *Conn) Close() error {
 
 // Dial allocates a TCP relay through the TURN server and connects it to host:port.
 func Dial(ctx context.Context, cfg Config, host string, port int) (net.Conn, error) {
-	ip, err := resolveIPv4(ctx, host)
+	ip, err := resolveCached(ctx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -683,9 +688,6 @@ func Dial(ctx context.Context, cfg Config, host string, port int) (net.Conn, err
 	if dr.err != nil {
 		return nil, dr.err
 	}
-	if tc, isTCP := dr.c.(*net.TCPConn); isTCP {
-		_ = tc.SetNoDelay(true)
-	}
 	dataR := &frameReader{r: dr.c}
 	bindTID := newTID()
 	_ = dr.c.SetWriteDeadline(time.Now().Add(readTimeout))
@@ -713,6 +715,8 @@ func Dial(ctx context.Context, cfg Config, host string, port int) (net.Conn, err
 		c:    c,
 	}
 	ok = true
+	// 建连后不再有并发请求，残留响应表可以丢掉
+	c.pend = nil
 	go c.keepalive()
 	return tc, nil
 }
