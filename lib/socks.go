@@ -59,7 +59,8 @@ func socksReplyAddr(c net.Conn, rep byte, addr *net.UDPAddr) {
 func serveSocks(c net.Conn, cfg Config) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
-	br := bufio.NewReader(c)
+	// 握手期最多读约 520 字节，默认 4KB 缓冲白白挂到连接结束
+	br := bufio.NewReaderSize(c, 512)
 
 	// 方法协商：只接受无鉴权
 	hdr := make([]byte, 2)
@@ -156,9 +157,11 @@ func serveConnect(c net.Conn, br *bufio.Reader, cfg Config, host string, port in
 			_ = rc.Close()
 		}
 		// 客户端已收尾；对端一直不回 FIN 时兜底强拆，否则隧道会空占一条 allocation
+		t := time.NewTimer(lingerTimeout)
+		defer t.Stop()
 		select {
 		case <-done:
-		case <-time.After(lingerTimeout):
+		case <-t.C:
 			_ = rc.Close()
 		}
 	}()
@@ -201,7 +204,8 @@ func serveUDPAssociate(c net.Conn, br *bufio.Reader, cfg Config) {
 		cmu    sync.Mutex
 		client *net.UDPAddr
 	)
-	// 中继 -> 客户端
+	// 中继 -> 客户端；这条协程独占 out，每包重置头部即可，不必每包分配
+	out := make([]byte, 10, 10+udpBufSize)
 	go func() {
 		for {
 			d, err := relay.Read()
@@ -215,12 +219,12 @@ func serveUDPAssociate(c net.Conn, br *bufio.Reader, cfg Config) {
 			if dst == nil {
 				continue
 			}
-			pkt := make([]byte, 10, 10+len(d.Data))
-			pkt[3] = atypIPv4
-			copy(pkt[4:8], d.Peer.To4())
-			binary.BigEndian.PutUint16(pkt[8:10], uint16(d.Port))
-			pkt = append(pkt, d.Data...)
-			_, _ = uc.WriteToUDP(pkt, dst)
+			out = out[:10]
+			out[3] = atypIPv4
+			copy(out[4:8], d.Peer.To4())
+			binary.BigEndian.PutUint16(out[8:10], uint16(d.Port))
+			out = append(out, d.Data...)
+			_, _ = uc.WriteToUDP(out, dst)
 		}
 	}()
 
@@ -240,7 +244,7 @@ func serveUDPAssociate(c net.Conn, br *bufio.Reader, cfg Config) {
 		if !ok {
 			continue
 		}
-		ip, err := resolveCached(host)
+		ip, err := resolveCached(context.Background(), host)
 		if err != nil {
 			continue
 		}
